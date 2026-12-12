@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Extension, getMarkRange } from '@tiptap/core'
-import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import { Plugin, PluginKey, NodeSelection, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import { useEditor, EditorContent, VueNodeViewRenderer } from '@tiptap/vue-3'
 import StarterKit from '@tiptap/starter-kit'
@@ -37,6 +37,14 @@ import {
   X,
 } from 'lucide-vue-next'
 import { looksLikeMarkdown, stripHtml } from '../utils/format'
+import {
+  imageUrl,
+  inlineImages,
+  resolveImageMarkers,
+  saveImageDataUrl,
+  toStoredHtml,
+} from '../utils/images'
+import { showToast } from '../stores/toast'
 import CodeBlockView from './CodeBlockView.vue'
 
 const props = defineProps<{
@@ -49,38 +57,92 @@ const emit = defineEmits<{
 }>()
 
 // ---------- 剪贴板图片 ----------
-async function fileToDataUrl(file: File): Promise<string> {
-  const raw = await new Promise<string>((resolve, reject) => {
+/** 图片最大边长：足够看清截图细节，又不至于让单张图撑出几 MB */
+const IMAGE_MAX_DIM = 1440
+/** WebP 编码质量：文字截图在这个档位仍然清晰，体积通常只有 PNG 的 1/5 ~ 1/10 */
+const IMAGE_QUALITY = 0.9
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(reader.result as string)
     reader.onerror = reject
     reader.readAsDataURL(file)
   })
-  if (file.type === 'image/gif') return raw
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+}
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new window.Image()
     el.onload = () => resolve(el)
     el.onerror = reject
-    el.src = raw
+    el.src = src
   })
-  const maxDim = 1280
-  const scale = Math.min(1, maxDim / Math.max(img.width, img.height))
-  if (scale >= 1) return raw
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.round(img.width * scale)
-  canvas.height = Math.round(img.height * scale)
-  canvas.getContext('2d')?.drawImage(img, 0, 0, canvas.width, canvas.height)
-  return canvas.toDataURL('image/png')
 }
 
+/**
+ * 图片转内嵌 data URL。
+ * 统一重编码为 WebP：旧实现只在尺寸超限时才处理、且输出 PNG，
+ * 导致截图类图片体积巨大（曾出现单篇笔记 1.6MB 全是 base64），既拖慢编辑也逼近 IPC 上限。
+ */
+async function fileToDataUrl(file: File): Promise<string> {
+  const raw = await readFileAsDataUrl(file)
+  // GIF 可能是动图，重编码会丢失动画；SVG 保持矢量特性
+  if (file.type === 'image/gif' || file.type === 'image/svg+xml') return raw
+
+  const img = await loadImage(raw)
+  const maxSide = Math.max(img.width, img.height)
+  const scale = maxSide > IMAGE_MAX_DIM ? IMAGE_MAX_DIM / maxSide : 1
+  // 已经很小且编码效率高的图（如小尺寸 WebP）直接保留原样
+  if (scale === 1 && raw.length < 160_000) return raw
+
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(img.width * scale))
+  canvas.height = Math.max(1, Math.round(img.height * scale))
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return raw
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+  // WebP 支持透明通道；若运行环境不支持编码 WebP，浏览器会回退为 PNG
+  const encoded = canvas.toDataURL('image/webp', IMAGE_QUALITY)
+  // 取更小的一份，避免「压缩后反而更大」
+  return encoded.length < raw.length ? encoded : raw
+}
+
+/**
+ * 从剪贴板 / 拖拽数据里取出图片文件。
+ * 有的截图工具（Snipaste、微信截图等）只往 items 里放文件而不填 files，
+ * 两处都读一遍，避免「粘了没反应」。
+ */
 function extractImages(source: DataTransfer | null): File[] {
-  return Array.from(source?.files ?? []).filter((f) => f.type.startsWith('image/'))
+  if (!source) return []
+  const out: File[] = []
+  const seen = new Set<string>()
+  const push = (file: File | null): void => {
+    if (!file || !file.type.startsWith('image/')) return
+    const key = `${file.type}|${file.size}|${file.name}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(file)
+  }
+  for (const file of Array.from(source.files ?? [])) push(file)
+  for (const item of Array.from(source.items ?? [])) {
+    if (item.kind === 'file') push(item.getAsFile())
+  }
+  return out
 }
 
 async function insertImageFiles(files: File[]): Promise<void> {
   for (const file of files) {
-    const src = await fileToDataUrl(file)
-    editor.value?.chain().focus().setImage({ src }).run()
+    try {
+      // 先压缩成 data URL，再落盘为 images/<hash>.<ext>，正文里只留引用
+      const dataUrl = await fileToDataUrl(file)
+      const name = await saveImageDataUrl(dataUrl)
+      editor.value?.chain().focus().setImage({ src: imageUrl(name) }).run()
+    } catch (err) {
+      console.error('插入图片失败:', err)
+      const reason = err instanceof Error ? err.message : String(err)
+      showToast(`图片「${file.name || '剪贴板图片'}」保存失败：${reason}`)
+    }
   }
 }
 
@@ -388,7 +450,8 @@ onBeforeUnmount(() => {
 })
 
 const editor = useEditor({
-  content: props.modelValue || '',
+  // 存储态里图片是 jotter-img://<name> 标记，渲染前换成可显示的协议 URL
+  content: resolveImageMarkers(props.modelValue || ''),
   extensions: [
     StarterKit.configure({ heading: { levels: [1, 2, 3, 4, 5] }, codeBlock: false }),
     // 代码块扩展：language 属性 + 折叠/语言选择 NodeView + 块内全选
@@ -424,7 +487,11 @@ const editor = useEditor({
         return VueNodeViewRenderer(CodeBlockView)
       },
     }),
-    ImageExtension.configure({ allowBase64: true }),
+    // 给图片加固定 class：单击选中/双击放大的判断都靠它
+    ImageExtension.configure({
+      allowBase64: true,
+      HTMLAttributes: { class: 'ProseMirror-image' },
+    }),
     Link.configure({
       openOnClick: false,
       autolink: true,
@@ -485,13 +552,30 @@ const editor = useEditor({
         openLinkMenu(view, anchor, event.clientX, event.clientY)
         return true
       },
+      // 双击图片：打开大图预览（单击只选中，见 handleClick）
+      dblclick: (_view, event) => {
+        const target = event.target as HTMLElement | null
+        if (target instanceof HTMLImageElement && target.classList.contains('ProseMirror-image')) {
+          previewSrc.value = target.getAttribute('src') ?? ''
+          return true
+        }
+        return false
+      },
     },
-    handleClick: (view, _pos, event) => {
+    handleClick: (view, pos, event) => {
       const target = event.target as HTMLElement
-      // 点击图片：大图预览
+      // 单击图片：选中该图片节点（ProseMirror 会给它加上 ProseMirror-selectednode，样式见 global.css）
       if (target instanceof HTMLImageElement) {
-        previewSrc.value = target.getAttribute('src') ?? ''
-        return true
+        const at = [pos, pos - 1].find((p) => {
+          const node = p >= 0 ? view.state.doc.nodeAt(p) : null
+          return node?.type.name === 'image'
+        })
+        if (at != null) {
+          view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, at)))
+          view.focus()
+          return true
+        }
+        return false
       }
       const anchor = target.closest('a')
       if (anchor?.href) {
@@ -522,7 +606,8 @@ const editor = useEditor({
     },
   },
   onUpdate: ({ editor: instance }) => {
-    emit('update:modelValue', instance.getHTML())
+    // 存回去时把协议 URL 换回 jotter-img:// 标记，正文文件里不出现本机路径
+    emit('update:modelValue', toStoredHtml(instance.getHTML()))
   },
 })
 
@@ -622,8 +707,9 @@ function copyPlain(): void {
 }
 
 async function copyRich(): Promise<void> {
-  const html = props.modelValue
-  const text = stripHtml(html, true)
+  // 图片外置后，复制时要把文件内容内联回 data URL，粘到 Word/微信里图片才在
+  const html = await inlineImages(props.modelValue)
+  const text = stripHtml(props.modelValue, true)
   try {
     await navigator.clipboard.write([
       new ClipboardItem({

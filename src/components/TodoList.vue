@@ -8,19 +8,21 @@ import {
   Plus,
   Trash2,
 } from 'lucide-vue-next'
-import { createTodo, removeTodo, store } from '../stores/data'
+import { childFolders, createTodo, folderMatcher, removeTodo, store } from '../stores/data'
 import {
   clearSelection,
+  currentFolderId,
   isCollapsed,
   registerFirstProvider,
   select,
   setTodoSort,
   toggleCollapsed,
   ui,
+  UNFILED,
 } from '../stores/ui'
 import { showToast } from '../stores/toast'
 import type { TodoItem, TodoSort, TodoStatus } from '../types'
-import { formatDue, isOverdue, splitByKeyword, stripHtml } from '../utils/format'
+import { formatDue, isOverdue, plainTextOf, splitByKeyword } from '../utils/format'
 import EmptyState from './EmptyState.vue'
 import FolderBar from './FolderBar.vue'
 import SearchBox from './SearchBox.vue'
@@ -42,10 +44,25 @@ const sortOptions: { value: TodoSort; label: string }[] = [
 
 const keyword = computed(() => ui.searchTodo.trim())
 
-/** 文件夹过滤（搜索时跨全部文件夹） */
-const scoped = computed(() =>
-  store.todos.filter((t) => keyword.value || ui.folderTodo === null || t.folderId === ui.folderTodo),
-)
+/** 文件夹过滤（搜索时跨全部文件夹；选中父文件夹时含其子文件夹内容） */
+const scoped = computed(() => {
+  if (keyword.value) return store.todos
+  return store.todos.filter(folderMatcher('todo', ui.folderTodo))
+})
+
+/** 当前选中的是顶层文件夹且它有子级时，条目上标出所属子文件夹 */
+const activeRoot = computed(() => {
+  const id = ui.folderTodo
+  if (!id || id === UNFILED) return null
+  const folder = store.folders.find((f) => f.id === id)
+  return folder && !folder.parentId && childFolders(folder.id).length ? folder : null
+})
+
+function leafName(todo: TodoItem): string {
+  if (!activeRoot.value || !todo.folderId) return ''
+  const folder = store.folders.find((f) => f.id === todo.folderId)
+  return folder?.parentId ? folder.name : ''
+}
 
 const searchHits = computed(() => {
   const kw = keyword.value.toLowerCase()
@@ -53,7 +70,7 @@ const searchHits = computed(() => {
   return scoped.value.filter(
     (t) =>
       t.title.toLowerCase().includes(kw) ||
-      stripHtml(t.content).toLowerCase().includes(kw),
+      plainTextOf(t, t.content).toLowerCase().includes(kw),
   )
 })
 
@@ -153,6 +170,8 @@ function onDragStart(e: DragEvent, todo: TodoItem): void {
   }
   dragId.value = todo.id
   e.dataTransfer?.setData('text/plain', todo.id)
+  // 拖到文件夹 chip 上时用它识别「把这条移进哪个文件夹」
+  e.dataTransfer?.setData('application/x-jotter-item', `todo:${todo.id}`)
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
     // 拖拽视觉跟随整条卡片而非小手柄
@@ -236,7 +255,7 @@ onMounted(() => {
       </div>
       <div class="header-actions">
         <SortMenu :model-value="ui.todoSort" :options="sortOptions" @update:model-value="setTodoSort" />
-        <button class="icon-btn accent" data-tip="新建待办 (Ctrl+N)" data-tip-dir="bottom" @click="createTodo(ui.folderTodo)">
+        <button class="icon-btn accent" data-tip="新建待办 (Ctrl+N)" data-tip-dir="bottom" @click="createTodo(currentFolderId('todo'))">
           <Plus :size="18" />
         </button>
       </div>
@@ -305,13 +324,14 @@ onMounted(() => {
                   <span v-else :class="{ 'empty-title': !todo.title }">{{ part.text }}</span>
                 </template>
                 <span v-if="todo.status === 'active'" class="badge active">进行中</span>
+                <span v-if="leafName(todo)" class="badge folder">{{ leafName(todo) }}</span>
               </div>
               <div class="item-sub" :class="{ overdue: todo.status !== 'done' && isOverdue(todo.dueAt) }">
                 {{ todo.dueAt != null ? formatDue(todo.dueAt) : '无日期' }}
                 <template v-if="keyword">
                   <span class="sub-preview">
                     ·
-                    <template v-for="(part, i) in splitByKeyword(stripHtml(todo.content) || '无描述', keyword)" :key="i">
+                    <template v-for="(part, i) in splitByKeyword(plainTextOf(todo, todo.content) || '无描述', keyword)" :key="i">
                       <mark v-if="part.hit" class="kw">{{ part.text }}</mark>
                       <span v-else>{{ part.text }}</span>
                     </template>
@@ -383,6 +403,7 @@ onMounted(() => {
 .list-scroll {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 4px 8px 24px;
   position: relative;
 }
@@ -514,6 +535,14 @@ onMounted(() => {
 .badge.active {
   color: var(--accent);
   background: var(--accent-soft);
+}
+/* 聚合视图里标出条目实际所属的子文件夹 */
+.badge.folder {
+  color: var(--text-secondary);
+  background: var(--hover);
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .item-sub {

@@ -106,6 +106,14 @@ textarea,
 select {
   font-family: inherit;
   color: inherit;
+  background: transparent;
+}
+
+/* 键盘操作的焦点环（鼠标点击不显示，避免视觉噪音） */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 4px;
 }
 
 ::selection {
@@ -236,6 +244,7 @@ select {
   color: var(--text);
   word-break: break-word;
   user-select: text;
+  caret-color: var(--accent);
 }
 .ProseMirror p {
   margin: 0.5em 0;
@@ -312,7 +321,14 @@ select {
   border-radius: 8px;
   display: block;
   margin: 8px 0;
-  cursor: zoom-in;
+  cursor: pointer;
+}
+
+/* 图片被选中：显示选中框（单击选中，双击放大） */
+.ProseMirror img.ProseMirror-selectednode {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 8px;
 }
 .ProseMirror code {
   background: var(--hover);
@@ -635,4 +651,25 @@ select {
 .toast-leave-to {
   opacity: 0;
   transform: translateY(8px);
+}
+
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.18s ease;
+}
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+
+/* 尊重系统「减弱动态效果」设置 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
 }

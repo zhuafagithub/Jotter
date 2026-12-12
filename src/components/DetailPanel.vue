@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   Check,
   Circle,
@@ -10,10 +10,20 @@ import {
   MoreHorizontal,
   Trash2,
 } from 'lucide-vue-next'
-import { removeNote, removeTodo, saveStatus, store } from '../stores/data'
+import {
+  childFolders,
+  moveItemToFolder,
+  removeNote,
+  removeTodo,
+  saveError,
+  saveStatus,
+  store,
+  topFolders,
+} from '../stores/data'
 import { clearSelection } from '../stores/ui'
 import { showToast } from '../stores/toast'
 import type { NoteItem, TodoItem, TodoStatus } from '../types'
+import { plainTextOf } from '../utils/format'
 import RichEditor from './RichEditor.vue'
 import DuePicker from './DuePicker.vue'
 
@@ -26,12 +36,34 @@ const editorRef = ref<InstanceType<typeof RichEditor> | null>(null)
 
 const todoItem = computed(() => (props.type === 'todo' ? (props.item as TodoItem) : null))
 
-const folders = computed(() => store.folders.filter((f) => f.kind === props.type))
+const topList = computed(() => topFolders(props.type))
 
 const saveStatusText = computed(() => {
   if (saveStatus.value === 'saving') return '保存中…'
   if (saveStatus.value === 'saved') return '已保存'
+  if (saveStatus.value === 'error') return '保存失败'
   return ''
+})
+
+// ---------- 字数统计（防抖，长文档不必每次按键都重算） ----------
+const charCount = ref(0)
+let statTimer: ReturnType<typeof setTimeout> | null = null
+
+function refreshCharCount(): void {
+  charCount.value = plainTextOf(props.item, props.item.content).replace(/\s/g, '').length
+}
+
+watch(
+  () => props.item.content,
+  () => {
+    if (statTimer) clearTimeout(statTimer)
+    statTimer = setTimeout(refreshCharCount, 300)
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  if (statTimer) clearTimeout(statTimer)
 })
 
 const titleProxy = computed({
@@ -99,10 +131,10 @@ async function copyRich(): Promise<void> {
 }
 
 function moveTo(folderId: string | null): void {
-  props.item.folderId = folderId
-  props.item.updatedAt = Date.now()
+  moveItemToFolder(props.type, props.item.id, folderId)
   moreOpen.value = false
-  showToast(folderId == null ? '已移至未分类' : '已移动到文件夹')
+  const name = folderId ? store.folders.find((f) => f.id === folderId)?.name : ''
+  showToast(name ? `已移入「${name}」` : '已移至未分类')
 }
 
 function onDelete(): void {
@@ -153,8 +185,16 @@ const moreOpen = ref(false)
       </div>
 
       <div class="detail-actions">
+        <span class="char-count" :title="`正文 ${charCount} 字（不含空白）`">{{ charCount }} 字</span>
         <Transition name="pop">
-          <span v-if="saveStatusText" class="save-status">{{ saveStatusText }}</span>
+          <span
+            v-if="saveStatusText"
+            class="save-status"
+            :class="{ error: saveStatus === 'error' }"
+            :title="saveStatus === 'error' ? saveError : ''"
+          >
+            {{ saveStatusText }}
+          </span>
         </Transition>
         <button class="icon-btn" data-tip="复制纯文本（保留换行）" data-tip-dir="bottom" @click="copyPlain">
           <Copy :size="16" />
@@ -196,15 +236,24 @@ const moreOpen = ref(false)
             <button class="menu-item sub" :class="{ on: item.folderId === null }" @click="moveTo(null)">
               未分类
             </button>
-            <button
-              v-for="folder in folders"
-              :key="folder.id"
-              class="menu-item sub"
-              :class="{ on: item.folderId === folder.id }"
-              @click="moveTo(folder.id)"
-            >
-              {{ folder.name }}
-            </button>
+            <template v-for="folder in topList" :key="folder.id">
+              <button
+                class="menu-item sub"
+                :class="{ on: item.folderId === folder.id }"
+                @click="moveTo(folder.id)"
+              >
+                {{ folder.name }}
+              </button>
+              <button
+                v-for="child in childFolders(folder.id)"
+                :key="child.id"
+                class="menu-item sub2"
+                :class="{ on: item.folderId === child.id }"
+                @click="moveTo(child.id)"
+              >
+                {{ child.name }}
+              </button>
+            </template>
           </div>
         </Transition>
       </div>
@@ -307,6 +356,17 @@ const moreOpen = ref(false)
   margin-right: 8px;
   white-space: nowrap;
 }
+.save-status.error {
+  color: var(--red);
+}
+
+.char-count {
+  font-size: 11px;
+  color: var(--text-placeholder);
+  margin-right: 8px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 
 .icon-btn.active {
   background: var(--hover);
@@ -345,6 +405,11 @@ const moreOpen = ref(false)
 .menu-item.sub {
   padding-left: 30px;
 }
+/* 子文件夹在「移动到」菜单里再缩进一级 */
+.menu-item.sub2 {
+  padding-left: 44px;
+  color: var(--text-secondary);
+}
 .menu-item.on {
   color: var(--accent);
 }
@@ -378,17 +443,22 @@ const moreOpen = ref(false)
   color: var(--text-placeholder);
 }
 
+/* 单一滚动区：外层不滚，只让编辑器正文滚动，避免嵌套滚动条与工具栏被滚走 */
 .detail-scroll {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .detail-content {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
   max-width: min(1080px, 100%);
   margin: 0 auto;
-  padding: 8px 32px 48px;
-  height: 100%;
+  padding: 8px 32px 32px;
   display: flex;
   flex-direction: column;
 }

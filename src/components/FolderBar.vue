@@ -1,21 +1,128 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { FolderPlus, Pencil, X } from 'lucide-vue-next'
-import { createFolder, removeFolder, renameFolder, store } from '../stores/data'
-import { setFolder, ui } from '../stores/ui'
+import { FolderPlus, Settings2 } from 'lucide-vue-next'
+import {
+  childFolders,
+  countItems,
+  countUnfiled,
+  createFolder,
+  folderDescendants,
+  moveItemToFolder,
+  renameFolder,
+  store,
+  topFolders,
+} from '../stores/data'
+import { setFolder, ui, UNFILED } from '../stores/ui'
+import { showToast } from '../stores/toast'
+import FolderManager from './FolderManager.vue'
+import type { Folder } from '../types'
 
 const props = defineProps<{ kind: 'todo' | 'note' }>()
 
-const folders = computed(() => store.folders.filter((f) => f.kind === props.kind))
-const activeId = computed(() => (props.kind === 'todo' ? ui.folderTodo : ui.folderNote))
+/** 拖拽条目时使用的自定义 MIME，避免与列表内排序的 text/plain 冲突 */
+const ITEM_MIME = 'application/x-jotter-item'
 
-// ---------- 横向滚动：滚轮平移 + 选中项滚入视野 ----------
+const filter = computed(() => (props.kind === 'todo' ? ui.folderTodo : ui.folderNote))
+const activeId = computed(() => (filter.value && filter.value !== UNFILED ? filter.value : null))
+
+/** 当前选中文件夹所属的顶层文件夹（选子级时，兄弟级也要能点到） */
+const activeRoot = computed(() => {
+  const id = activeId.value
+  if (!id) return null
+  const folder = store.folders.find((f) => f.id === id)
+  if (!folder) return null
+  return folder.parentId ?? folder.id
+})
+
+interface Chip {
+  key: string
+  label: string
+  count: number
+  active: boolean
+  level: 0 | 1
+  /** 可以拖入的文件夹 id；null = 未分类；undefined = 不接受拖放（全部） */
+  dropId?: string | null
+  folder?: Folder
+}
+
+function countAll(): number {
+  return props.kind === 'todo'
+    ? store.todos.filter((t) => t.status !== 'done').length
+    : store.notes.length
+}
+
+const chips = computed<Chip[]>(() => {
+  const out: Chip[] = [
+    { key: 'all', label: '全部', count: countAll(), active: filter.value === null, level: 0 },
+    {
+      key: 'unfiled',
+      label: '未分类',
+      count: countUnfiled(props.kind),
+      active: filter.value === UNFILED,
+      level: 0,
+      dropId: null,
+    },
+  ]
+  for (const top of topFolders(props.kind)) {
+    out.push({
+      key: top.id,
+      label: top.name,
+      count: countItems(props.kind, folderDescendants(top.id)),
+      active: filter.value === top.id,
+      level: 0,
+      dropId: top.id,
+      folder: top,
+    })
+    if (activeRoot.value === top.id) {
+      for (const child of childFolders(top.id)) {
+        out.push({
+          key: child.id,
+          label: child.name,
+          count: countItems(props.kind, [child.id]),
+          active: filter.value === child.id,
+          level: 1,
+          dropId: child.id,
+          folder: child,
+        })
+      }
+    }
+  }
+  return out
+})
+
+// ---------- 拖入文件夹 ----------
+const dragOverKey = ref<string | null>(null)
+
+function onDragOver(e: DragEvent, chip: Chip): void {
+  if (chip.dropId === undefined) return
+  const types = e.dataTransfer?.types ?? []
+  if (!types.includes(ITEM_MIME)) return
+  dragOverKey.value = chip.key
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+  e.preventDefault()
+}
+
+function onDragLeave(chip: Chip): void {
+  if (dragOverKey.value === chip.key) dragOverKey.value = null
+}
+
+function onDrop(e: DragEvent, chip: Chip): void {
+  if (chip.dropId === undefined) return
+  e.preventDefault()
+  dragOverKey.value = null
+  const raw = e.dataTransfer?.getData(ITEM_MIME) ?? ''
+  const [kind, id] = raw.split(':')
+  if (kind !== props.kind || !id) return
+  if (!moveItemToFolder(props.kind, id, chip.dropId)) return
+  showToast(chip.dropId ? `已移入「${chip.label}」` : '已移到未分类')
+}
+
+// ---------- 横向滚动 ----------
 const scrollEl = ref<HTMLElement | null>(null)
 
 function onWheel(e: WheelEvent): void {
   const el = scrollEl.value
   if (!el) return
-  // 仅当内容溢出时拦截纵向滚轮，平移为横向滚动
   if (el.scrollWidth <= el.clientWidth) return
   if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
     el.scrollLeft += e.deltaY
@@ -23,135 +130,121 @@ function onWheel(e: WheelEvent): void {
   }
 }
 
-watch(activeId, async () => {
+watch(filter, async () => {
   await nextTick()
   scrollEl.value
     ?.querySelector('.chip.active')
     ?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
 })
 
-/** 新建/重命名输入框出现时滚动到最右侧，确保可见 */
-async function scrollToInput(): Promise<void> {
+// ---------- 双击改名 / 新建 ----------
+const renamingId = ref<string | null>(null)
+const nameDraft = ref('')
+const nameInput = ref<HTMLInputElement | null>(null)
+
+async function startRename(chip: Chip): Promise<void> {
+  if (!chip.folder) return
+  creating.value = false
+  renamingId.value = chip.key
+  nameDraft.value = chip.label
+  await nextTick()
+  nameInput.value?.focus()
+  nameInput.value?.select()
+}
+
+function commitRename(): void {
+  if (renamingId.value) renameFolder(renamingId.value, nameDraft.value)
+  renamingId.value = null
+}
+
+const creating = ref(false)
+const newName = ref('')
+const newInput = ref<HTMLInputElement | null>(null)
+
+async function startCreate(): Promise<void> {
+  renamingId.value = null
+  creating.value = true
+  newName.value = ''
   await nextTick()
   const el = scrollEl.value
   if (el) el.scrollLeft = el.scrollWidth
+  newInput.value?.focus()
 }
 
-function countOf(folderId: string | null): number {
-  return props.kind === 'todo'
-    ? store.todos.filter((t) => t.folderId === folderId && t.status !== 'done').length
-    : store.notes.filter((n) => n.folderId === folderId).length
+function commitCreate(): void {
+  const name = newName.value.trim()
+  if (name) {
+    // 在某个父文件夹里新建时，直接建成它的子文件夹
+    createFolder(props.kind, name, activeRoot.value)
+  }
+  creating.value = false
 }
 
-function totalCount(): number {
-  return props.kind === 'todo'
-    ? store.todos.filter((t) => t.status !== 'done').length
-    : store.notes.length
-}
-
-// ---------- 新建 / 重命名内联输入 ----------
-const adding = ref(false)
-const editingId = ref<string | null>(null)
-const inputVal = ref('')
-const inputEl = ref<HTMLInputElement | null>(null)
-
-async function startAdd(): Promise<void> {
-  editingId.value = null
-  adding.value = true
-  inputVal.value = ''
-  await scrollToInput()
-  inputEl.value?.focus()
-}
-
-async function startRename(id: string, name: string): Promise<void> {
-  adding.value = false
-  editingId.value = id
-  inputVal.value = name
-  await nextTick()
-  inputEl.value?.focus()
-  inputEl.value?.select()
-}
-
-function commitInput(): Promise<void> | void {
-  const name = inputVal.value.trim()
-  if (adding.value && name) createFolder(props.kind, name)
-  if (editingId.value && name) renameFolder(editingId.value, name)
-  cancelInput()
-}
-
-function cancelInput(): void {
-  adding.value = false
-  editingId.value = null
-  inputVal.value = ''
-}
-
-function onDelete(id: string): void {
-  if (activeId.value === id) setFolder(props.kind, null)
-  removeFolder(id)
-}
+// ---------- 管理面板 ----------
+const managerOpen = ref(false)
 </script>
 
 <template>
   <div class="folder-bar">
     <div ref="scrollEl" class="chips-scroll" @wheel="onWheel">
-      <button
-        class="chip"
-        :class="{ active: activeId === null }"
-        @click="setFolder(kind, null)"
-      >
-        全部
-        <span class="chip-count">{{ totalCount() }}</span>
-      </button>
-
-      <template v-for="folder in folders" :key="folder.id">
-        <div
-          v-if="editingId === folder.id"
-          class="chip editing"
-          @click.stop
-        >
+      <template v-for="chip in chips" :key="chip.key">
+        <div v-if="renamingId === chip.key" class="chip editing" @click.stop>
           <input
-            ref="inputEl"
-            v-model="inputVal"
+            ref="nameInput"
+            v-model="nameDraft"
             class="chip-input"
-            maxlength="12"
-            @keydown.enter="commitInput"
-            @keydown.esc="cancelInput"
-            @blur="commitInput"
+            maxlength="60"
+            @keydown.enter.prevent="commitRename"
+            @keydown.esc.prevent="renamingId = null"
+            @blur="commitRename"
           />
         </div>
         <button
           v-else
           class="chip"
-          :class="{ active: activeId === folder.id }"
-          @click="setFolder(kind, folder.id)"
-          @dblclick="startRename(folder.id, folder.name)"
+          :class="[
+            { active: chip.active, 'lv1': chip.level === 1 },
+            { 'drop-target': dragOverKey === chip.key },
+          ]"
+          @click="setFolder(kind, chip.key === 'all' ? null : chip.key === 'unfiled' ? UNFILED : chip.key)"
+          @dblclick="startRename(chip)"
+          @dragover="onDragOver($event, chip)"
+          @dragleave="onDragLeave(chip)"
+          @drop="onDrop($event, chip)"
         >
-          <span class="chip-name">{{ folder.name }}</span>
-          <span class="chip-count">{{ countOf(folder.id) }}</span>
-          <span class="chip-ops" @click.stop>
-            <Pencil :size="11" class="op" @click="startRename(folder.id, folder.name)" />
-            <X :size="12" class="op danger" @click="onDelete(folder.id)" />
-          </span>
+          <span v-if="chip.level === 1" class="chip-branch">└</span>
+          <span class="chip-name">{{ chip.label }}</span>
+          <span class="chip-count">{{ chip.count }}</span>
         </button>
       </template>
 
-      <div v-if="adding" class="chip editing" @click.stop>
+      <div v-if="creating" class="chip editing" @click.stop>
         <input
-          ref="inputEl"
-          v-model="inputVal"
+          ref="newInput"
+          v-model="newName"
           class="chip-input"
-          placeholder="文件夹名"
-          maxlength="12"
-          @keydown.enter="commitInput"
-          @keydown.esc="cancelInput"
-          @blur="commitInput"
+          :placeholder="activeRoot ? '子文件夹名' : '文件夹名'"
+          maxlength="60"
+          @keydown.enter.prevent="commitCreate"
+          @keydown.esc.prevent="creating = false"
+          @blur="commitCreate"
         />
       </div>
 
-      <button class="chip add" data-tip="新建文件夹" data-tip-dir="bottom" @click="startAdd">
+      <button class="chip add" data-tip="新建文件夹" data-tip-dir="bottom" @click="startCreate">
         <FolderPlus :size="13" />
       </button>
+      <button
+        class="chip add"
+        data-tip="管理文件夹（重命名/删除/排序）"
+        data-tip-dir="bottom"
+        @click="managerOpen = true"
+      >
+        <Settings2 :size="13" />
+      </button>
     </div>
+
+    <FolderManager :kind="kind" :open="managerOpen" @update:open="managerOpen = $event" />
   </div>
 </template>
 
@@ -209,6 +302,26 @@ function onDelete(id: string): void {
   font-weight: 500;
 }
 
+/* 子文件夹 chip：缩进 + 分支符号，视觉上挂在父级下面 */
+.chip.lv1 {
+  padding-left: 6px;
+  border-left: 2px solid var(--border-light);
+  border-radius: 0 7px 7px 0;
+  color: var(--text-secondary);
+}
+
+.chip-branch {
+  color: var(--text-placeholder);
+  font-size: 11px;
+}
+
+/* 拖动条目经过时的可放置提示 */
+.chip.drop-target {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .chip-name {
   max-width: 96px;
   overflow: hidden;
@@ -221,30 +334,6 @@ function onDelete(id: string): void {
 }
 .chip.active .chip-count {
   color: var(--accent);
-}
-
-.chip-ops {
-  display: none;
-  align-items: center;
-  gap: 2px;
-}
-.chip:hover .chip-count {
-  display: none;
-}
-.chip:hover .chip-ops {
-  display: inline-flex;
-}
-
-.op {
-  border-radius: 3px;
-  padding: 1px;
-  color: var(--text-placeholder);
-}
-.op:hover {
-  color: var(--text);
-}
-.op.danger:hover {
-  color: var(--red);
 }
 
 .chip.add {
@@ -261,7 +350,7 @@ function onDelete(id: string): void {
 }
 
 .chip-input {
-  width: 84px;
+  width: 96px;
   border: none;
   outline: none;
   background: transparent;

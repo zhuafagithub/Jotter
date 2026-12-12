@@ -30,11 +30,15 @@ export interface NoteItem {
   updatedAt: number
 }
 
-/** 文件夹（待办与笔记各自独立） */
+/** 文件夹（待办与笔记各自独立，最多两级） */
 export interface Folder {
   id: string
   name: string
   kind: 'todo' | 'note'
+  /** 父文件夹 id；null 表示顶层。子文件夹不能再有子级（最多两级） */
+  parentId: string | null
+  /** 同级排序序号（越小越靠前） */
+  order: number | null
   createdAt: number
 }
 

@@ -88,6 +88,21 @@ export function preview(html: string, limit = 30): string {
   return text.length > limit ? `${text.slice(0, limit)}…` : text || '空白笔记'
 }
 
+/**
+ * 带缓存的 HTML -> 纯文本。
+ * 列表预览与搜索会在每次按键时对**所有**条目做一遍 stripHtml，
+ * 单篇正文可能有几 MB，不缓存会明显卡顿。以条目对象 + 当前 HTML 为键，内容变了自动失效。
+ */
+const plainCache = new WeakMap<object, { html: string; text: string }>()
+
+export function plainTextOf(owner: object, html: string): string {
+  const hit = plainCache.get(owner)
+  if (hit && hit.html === html) return hit.text
+  const text = stripHtml(html)
+  plainCache.set(owner, { html, text })
+  return text
+}
+
 /** 启发式判断纯文本是否像 Markdown */
 export function looksLikeMarkdown(text: string): boolean {
   if (!text || text.length > 100_000) return false

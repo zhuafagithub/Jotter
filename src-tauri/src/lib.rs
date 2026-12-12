@@ -1,8 +1,8 @@
-// Tauri 命令：本地 JSON 持久化（appDataDir/data.json）
-// 数据结构由前端定义（types.ts），此处仅透传 JSON 字符串，保证前后端模型单一来源。
+// 小记 Jotter —— Tauri 入口
+//
+// 存储层（分文件 + 外置图片）见 `storage` 模块；这里只保留联网更新与系统托盘。
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -13,63 +13,12 @@ use tauri::{
     Emitter, Manager,
 };
 
+mod storage;
+use storage::WriteState;
+
 /// 更新检查所指向的 GitHub 仓库
 const RELEASE_API: &str = "https://api.github.com/repos/zhuafagithub/Jotter/releases/latest";
 const USER_AGENT: &str = "Jotter-Updater";
-
-/// 数据目录固定为 %APPDATA%\Jotter_xiaoji（避免与其他软件目录重名）
-fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let base = app
-        .path()
-        .data_dir()
-        .map_err(|e| format!("无法定位应用数据目录: {e}"))?;
-    let dir = base.join("Jotter_xiaoji");
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录: {e}"))?;
-    Ok(dir)
-}
-
-/// 返回数据文件完整路径，并确保目录存在
-fn data_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    Ok(data_dir(app)?.join("data.json"))
-}
-
-/// 旧版本数据文件（旧 identifier 目录命名时代），用于首次启动自动迁移
-fn legacy_data_file(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let base = app.path().data_dir().ok()?;
-    Some(base.join("com.zhuaf.sticky-notes").join("data.json"))
-}
-
-/// 读取数据；首次启动（文件不存在）自动从旧目录迁移，仍无则返回空字符串
-#[tauri::command]
-fn load_data(app: tauri::AppHandle) -> Result<String, String> {
-    let path = data_file(&app)?;
-    if !path.exists() {
-        if let Some(old) = legacy_data_file(&app) {
-            if old.exists() {
-                let _ = fs::copy(&old, &path);
-            }
-        }
-    }
-    match fs::read_to_string(&path) {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(String::new()),
-    }
-}
-
-/// 原子写入：先写临时文件再重命名，避免写一半崩溃导致数据损坏
-#[tauri::command]
-fn save_data(app: tauri::AppHandle, data: String) -> Result<(), String> {
-    let path = data_file(&app)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, data).map_err(|e| format!("写入失败: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("落盘失败: {e}"))
-}
-
-/// 供「设置」面板展示数据文件位置
-#[tauri::command]
-fn data_path(app: tauri::AppHandle) -> Result<String, String> {
-    data_file(&app).map(|p| p.to_string_lossy().into_owned())
-}
 
 // ---------- 联网更新 ----------
 
@@ -93,7 +42,18 @@ fn http_client() -> Result<reqwest::Client, String> {
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|e| format!("初始化网络客户端失败: {e}"))
+        .map_err(|e| format!("初始化网络客户端失败: {}", describe_err(&e)))
+}
+
+/// 拼接错误链，便于定位真实的底层原因（如 TLS 证书校验失败）
+fn describe_err(err: &reqwest::Error) -> String {
+    let mut msg = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        msg.push_str(&format!("：{cause}"));
+        source = cause.source();
+    }
+    msg
 }
 
 /// 查询 GitHub 最新 Release，返回版本号、更新说明与安装包下载地址
@@ -103,7 +63,7 @@ async fn check_update() -> Result<ReleaseInfo, String> {
         .get(RELEASE_API)
         .send()
         .await
-        .map_err(|e| format!("网络请求失败: {e}"))?;
+        .map_err(|e| format!("网络请求失败: {}", describe_err(&e)))?;
     if !resp.status().is_success() {
         return Err(format!("GitHub 接口返回 {}", resp.status()));
     }
@@ -163,7 +123,7 @@ async fn download_update(
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("下载失败: {e}"))?;
+        .map_err(|e| format!("下载失败: {}", describe_err(&e)))?;
     if !resp.status().is_success() {
         return Err(format!("下载失败: HTTP {}", resp.status()));
     }
@@ -220,10 +180,22 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_opener::init())
+        // 外置图片：jotterimg://<name> 由 Rust 直接读 images 目录（只认文件名，不认路径）
+        .register_uri_scheme_protocol("jotterimg", |ctx, request| {
+            storage::serve_image(ctx.app_handle(), request.uri().path())
+        })
+        .manage(WriteState::default())
         .invoke_handler(tauri::generate_handler![
-            load_data,
-            save_data,
-            data_path,
+            storage::load_store,
+            storage::write_begin,
+            storage::write_append,
+            storage::write_commit,
+            storage::write_abort,
+            storage::item_delete,
+            storage::image_read,
+            storage::images_gc,
+            storage::data_path,
+            storage::data_stats,
             check_update,
             download_update,
             install_update

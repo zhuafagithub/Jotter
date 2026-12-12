@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { getVersion } from '@tauri-apps/api/app'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { openPath, openUrl, revealItemInDir } from '@tauri-apps/plugin-opener'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import {
   ExternalLink,
   FlaskConical,
@@ -18,7 +18,8 @@ import {
   Sun,
 } from 'lucide-vue-next'
 import { setView, ui } from '../stores/ui'
-import { flushSave } from '../stores/data'
+import { flushSave, loadState, saveError, saveStatus } from '../stores/data'
+import { revealDataFile, formatBytes } from '../utils/system'
 import { useTheme } from '../composables/useTheme'
 import AppLogo from './AppLogo.vue'
 
@@ -28,6 +29,7 @@ const version = ref('')
 const GITHUB_URL = 'https://github.com/zhuafagithub/Jotter'
 const showSettings = ref(false)
 const dataPath = ref('')
+const dataStats = ref({ total: 0, items: 0, images: 0, itemCount: 0, imageCount: 0 })
 
 const navItems = [
   { key: 'todo' as const, icon: ListTodo, tip: '待办' },
@@ -143,15 +145,35 @@ async function installUpdate(): Promise<void> {
   }
 }
 
+async function refreshDataInfo(): Promise<void> {
+  // 保存完再统计，保证读到的是最新体积
+  await flushSave()
+  try {
+    const s = await invoke<{
+      path: string
+      index_size: number
+      items_size: number
+      images_size: number
+      item_count: number
+      image_count: number
+    }>('data_stats')
+    dataPath.value = s.path
+    dataStats.value = {
+      total: s.index_size + s.items_size + s.images_size,
+      items: s.items_size,
+      images: s.images_size,
+      itemCount: s.item_count,
+      imageCount: s.image_count,
+    }
+  } catch {
+    dataPath.value = ''
+    dataStats.value = { total: 0, items: 0, images: 0, itemCount: 0, imageCount: 0 }
+  }
+}
+
 async function toggleSettings(): Promise<void> {
   showSettings.value = !showSettings.value
-  if (showSettings.value && !dataPath.value) {
-    try {
-      dataPath.value = await invoke<string>('data_path')
-    } catch {
-      dataPath.value = ''
-    }
-  }
+  if (showSettings.value) void refreshDataInfo()
   if (showSettings.value && updateState.value === 'idle') void checkUpdate()
 }
 
@@ -201,22 +223,8 @@ function openGithub(): void {
 }
 
 /** 在资源管理器中定位数据文件（失败则退化为打开其所在目录） */
-async function openDataFolder(): Promise<void> {
-  const p = dataPath.value
-  if (!p) return
-  try {
-    await revealItemInDir(p)
-  } catch {
-    const sep = p.includes('\\') ? '\\' : '/'
-    const dir = p.slice(0, Math.max(p.lastIndexOf(sep), 0))
-    if (dir) {
-      try {
-        await openPath(dir)
-      } catch {
-        /* 忽略：用户环境不支持时静默 */
-      }
-    }
-  }
+function openDataFolder(): void {
+  void revealDataFile(dataPath.value)
 }
 </script>
 
@@ -329,6 +337,15 @@ async function openDataFolder(): Promise<void> {
               >
                 <FolderOpen :size="13" />
               </button>
+            </div>
+            <div class="settings-meta">
+              <span>共 {{ formatBytes(dataStats.total) }}</span>
+              <span>· {{ dataStats.itemCount }} 条内容 {{ formatBytes(dataStats.items) }}</span>
+              <span>· {{ dataStats.imageCount }} 张图片 {{ formatBytes(dataStats.images) }}</span>
+              <span v-if="loadState === 'failed'" class="meta-danger">· 读取失败，已停止写入</span>
+              <span v-else-if="saveStatus === 'error'" class="meta-danger" :title="saveError">
+                · 保存失败
+              </span>
             </div>
           </div>
         </Transition>
@@ -640,6 +657,20 @@ async function openDataFolder(): Promise<void> {
   line-height: 1.5;
   max-height: 60px;
   overflow: hidden;
+}
+
+.settings-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--text-placeholder);
+  font-variant-numeric: tabular-nums;
+}
+
+.meta-danger {
+  color: var(--red);
 }
 
 .path-open {

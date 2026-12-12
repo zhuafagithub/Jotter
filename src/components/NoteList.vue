@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { GripVertical, Plus, StickyNote, Trash2 } from 'lucide-vue-next'
-import { createNote, removeNote, store } from '../stores/data'
+import { childFolders, createNote, folderMatcher, removeNote, store } from '../stores/data'
 import {
   clearSelection,
+  currentFolderId,
   registerFirstProvider,
   select,
   setNoteSort,
   ui,
+  UNFILED,
 } from '../stores/ui'
 import { showToast } from '../stores/toast'
 import type { NoteItem, NoteSort } from '../types'
-import { formatTime, splitByKeyword, stripHtml } from '../utils/format'
+import { formatTime, plainTextOf, splitByKeyword } from '../utils/format'
 import EmptyState from './EmptyState.vue'
 import FolderBar from './FolderBar.vue'
 import SearchBox from './SearchBox.vue'
@@ -25,9 +27,24 @@ const sortOptions: { value: NoteSort; label: string }[] = [
 
 const keyword = computed(() => ui.searchNote.trim())
 
-const scoped = computed(() =>
-  store.notes.filter((n) => keyword.value || ui.folderNote === null || n.folderId === ui.folderNote),
-)
+const scoped = computed(() => {
+  if (keyword.value) return store.notes
+  return store.notes.filter(folderMatcher('note', ui.folderNote))
+})
+
+/** 当前选中的是顶层文件夹且它有子级时，条目上标出所属子文件夹 */
+const activeRoot = computed(() => {
+  const id = ui.folderNote
+  if (!id || id === UNFILED) return null
+  const folder = store.folders.find((f) => f.id === id)
+  return folder && !folder.parentId && childFolders(folder.id).length ? folder : null
+})
+
+function leafName(note: NoteItem): string {
+  if (!activeRoot.value || !note.folderId) return ''
+  const folder = store.folders.find((f) => f.id === note.folderId)
+  return folder?.parentId ? folder.name : ''
+}
 
 /** 自定义顺序：order 小者在前，未编号的排后面 */
 const orderCmp = (a: NoteItem, b: NoteItem): number =>
@@ -40,7 +57,7 @@ const notes = computed<NoteItem[]>(() => {
   if (kw) {
     list = list.filter(
       (n) =>
-        n.title.toLowerCase().includes(kw) || stripHtml(n.content).toLowerCase().includes(kw),
+        n.title.toLowerCase().includes(kw) || plainTextOf(n, n.content).toLowerCase().includes(kw),
     )
   }
   switch (ui.noteSort) {
@@ -61,10 +78,9 @@ const dropBefore = ref(false)
 const canDrag = computed(() => ui.noteSort === 'custom' && !keyword.value)
 
 function onDragStart(e: DragEvent, note: NoteItem): void {
-  if (!canDrag.value) {
-    e.preventDefault()
-    return
-  }
+  // 无论排序方式都能拖到文件夹 chip 上；列表内重排只在自定义排序下生效
+  e.dataTransfer?.setData('application/x-jotter-item', `note:${note.id}`)
+  if (!canDrag.value) return
   dragId.value = note.id
   e.dataTransfer?.setData('text/plain', note.id)
   if (e.dataTransfer) {
@@ -134,7 +150,7 @@ onMounted(() => {
       </div>
       <div class="header-actions">
         <SortMenu :model-value="ui.noteSort" :options="sortOptions" @update:model-value="setNoteSort" />
-        <button class="icon-btn accent" data-tip="新建笔记 (Ctrl+N)" data-tip-dir="bottom" @click="createNote(ui.folderNote)">
+        <button class="icon-btn accent" data-tip="新建笔记 (Ctrl+N)" data-tip-dir="bottom" @click="createNote(currentFolderId('note'))">
           <Plus :size="18" />
         </button>
       </div>
@@ -161,9 +177,8 @@ onMounted(() => {
             @drop="onDrop($event, note)"
           >
             <button
-              v-if="canDrag"
               class="drag-handle"
-              data-tip="按住拖动排序"
+              :data-tip="canDrag ? '按住拖动排序，或拖到上方文件夹' : '拖到上方文件夹可移动'"
               data-tip-dir="top"
               :draggable="true"
               @dragstart="onDragStart($event, note)"
@@ -179,12 +194,15 @@ onMounted(() => {
                   <span v-else :class="{ 'empty-title': !note.title }">{{ part.text }}</span>
                 </template>
               </div>
+              <span v-if="leafName(note)" class="leaf-tag" :title="`所在子文件夹：${leafName(note)}`">
+                {{ leafName(note) }}
+              </span>
               <div class="item-time">
                 {{ formatTime(ui.noteSort === 'created' ? note.createdAt : note.updatedAt) }}
               </div>
             </div>
             <div class="item-preview">
-              <template v-for="(part, i) in splitByKeyword(stripHtml(note.content) || '空白笔记', keyword)" :key="i">
+              <template v-for="(part, i) in splitByKeyword(plainTextOf(note, note.content) || '空白笔记', keyword)" :key="i">
                 <mark v-if="part.hit" class="kw">{{ part.text }}</mark>
                 <span v-else>{{ part.text }}</span>
               </template>
@@ -247,6 +265,7 @@ onMounted(() => {
 .list-scroll {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 4px 8px 24px;
   position: relative;
 }
@@ -332,9 +351,12 @@ onMounted(() => {
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .item-title {
+  flex: 1;
+  min-width: 0;
   font-size: 14px;
   font-weight: 500;
   line-height: 1.4;
@@ -352,6 +374,21 @@ onMounted(() => {
   font-size: 11px;
   color: var(--text-placeholder);
   flex-shrink: 0;
+}
+
+/* 聚合视图里标出条目实际所属的子文件夹 */
+.leaf-tag {
+  flex-shrink: 0;
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  background: var(--hover);
 }
 
 .item-preview {

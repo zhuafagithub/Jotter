@@ -25,6 +25,12 @@ function loadView(): ViewKind {
   return VIEWS.includes(v) ? v : 'todo'
 }
 
+/** 「未分类」筛选用到的哨兵值（区别于 null=全部、文件夹 id=具体文件夹） */
+export const UNFILED = '__unfiled__'
+
+/** 文件夹筛选值：null 全部 / UNFILED 未分类 / 其他为文件夹 id */
+export type FolderFilter = string | null
+
 /** 界面状态：当前视图、待办排序、选中条目、文件夹、搜索、折叠 */
 export const ui = reactive({
   view: loadView(),
@@ -32,8 +38,8 @@ export const ui = reactive({
   noteSort: load<NoteSort>('ui.noteSort', 'updated'),
   selectedType: null as 'todo' | 'note' | null,
   selectedId: null as string | null,
-  folderTodo: load<string | null>('ui.folderTodo', null),
-  folderNote: load<string | null>('ui.folderNote', null),
+  folderTodo: load<FolderFilter>('ui.folderTodo', null),
+  folderNote: load<FolderFilter>('ui.folderNote', null),
   searchTodo: '',
   searchNote: '',
   collapsed: load('ui.collapsed', collapsedFallback),
@@ -70,7 +76,7 @@ export function clearSelection(): void {
   ui.selectedId = null
 }
 
-export function setFolder(kind: 'todo' | 'note', id: string | null): void {
+export function setFolder(kind: 'todo' | 'note', id: FolderFilter): void {
   if (kind === 'todo') {
     ui.folderTodo = id
     persist('ui.folderTodo', id)
@@ -78,6 +84,12 @@ export function setFolder(kind: 'todo' | 'note', id: string | null): void {
     ui.folderNote = id
     persist('ui.folderNote', id)
   }
+}
+
+/** 当前筛选对应的真实文件夹 id：全部 / 未分类 都落到 null（未分类） */
+export function currentFolderId(kind: 'todo' | 'note'): string | null {
+  const filter = kind === 'todo' ? ui.folderTodo : ui.folderNote
+  return filter && filter !== UNFILED ? filter : null
 }
 
 export function toggleCollapsed(groupKey: string): void {
@@ -100,6 +112,9 @@ const firstProviders: Partial<Record<'todo' | 'note', () => string | null>> = {}
 
 export function registerFirstProvider(kind: 'todo' | 'note', fn: () => string | null): void {
   firstProviders[kind] = fn
+  // 列表组件是在 setView 之后才挂载的，那一次自动选中会落空（右侧一片空白）。
+  // 挂载登记时补一次，保证切页签总能直接看到第一条内容。
+  if (ui.view === kind && !ui.selectedId) selectFirstOfView(kind)
 }
 
 export function selectFirstOfView(kind: 'todo' | 'note'): void {
